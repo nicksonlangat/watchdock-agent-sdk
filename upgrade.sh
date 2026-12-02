@@ -1,175 +1,97 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# WatchDock Agent - upgrade from a GitHub release
+# Usage: sudo ./upgrade.sh [version]      e.g. sudo ./upgrade.sh 1.5.3 (default: latest)
+#
+# The release is downloaded and verified before the agent is stopped, the whole release is
+# unpacked (no hardcoded file list), and any failure after the stop restores the previous
+# files and config and starts the agent again: an upgrade never leaves it stopped.
 
-# WatchDock Agent - Upgrade Script
-# Usage: sudo ./upgrade.sh [version]
-# Example: sudo ./upgrade.sh 1.0.1
-
-set -e
+set -euo pipefail
 
 VERSION="${1:-latest}"
 AGENT_DIR="/opt/watchdock-agent"
 SERVICE_NAME="watchdock-agent"
-BACKUP_DIR="/opt/watchdock-agent-backup-$(date +%Y%m%d-%H%M%S)"
 REPO_URL="https://github.com/nicksonlangat/platform_obs_agent"
 
-# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
 NC='\033[0m'
 
-log() {
-    echo -e "${GREEN}[UPGRADE]${NC} $1"
-}
+log() { echo -e "${GREEN}[UPGRADE]${NC} $1"; }
+warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
+error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
-warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
-}
+[[ $EUID -eq 0 ]] || error "This script must be run as root. Use: sudo ./upgrade.sh [version]"
+[[ -f "$AGENT_DIR/agent_config.json" ]] || error "No agent found at $AGENT_DIR. Install it first."
 
-error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-    exit 1
-}
+WORK_DIR=$(mktemp -d)
+BACKUP_DIR="/opt/watchdock-agent-backup-$(date +%Y%m%d-%H%M%S)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Check root
-if [[ $EUID -ne 0 ]]; then
-    error "This script must be run as root. Use: sudo ./upgrade.sh"
-fi
-
-# Show banner
-echo -e "${BLUE}════════════════════════════════════════════════════════${NC}"
-echo -e "${BLUE}          WatchDock Agent - Upgrade Tool${NC}"
-echo -e "${BLUE}════════════════════════════════════════════════════════${NC}"
-echo
-
-# Check if agent is installed
-if [[ ! -d "$AGENT_DIR" ]]; then
-    error "Agent not found at $AGENT_DIR. Please run install.sh first."
-fi
-
-# Get current version
-CURRENT_VERSION="unknown"
-if [[ -f "$AGENT_DIR/VERSION" ]]; then
-    CURRENT_VERSION=$(cat "$AGENT_DIR/VERSION")
-fi
-
-log "Current version: $CURRENT_VERSION"
-log "Upgrading to: $VERSION"
-echo
-
-# Stop the service
-log "Stopping agent service..."
-systemctl stop "$SERVICE_NAME" 2>/dev/null || warning "Service not running"
-
-# Backup current installation
-log "Creating backup at: $BACKUP_DIR"
-cp -r "$AGENT_DIR" "$BACKUP_DIR"
-
-# Backup config specifically
-CONFIG_BACKUP="/tmp/agent_config_backup.json"
-if [[ -f "$AGENT_DIR/agent_config.json" ]]; then
-    cp "$AGENT_DIR/agent_config.json" "$CONFIG_BACKUP"
-    log "Config backed up to: $CONFIG_BACKUP"
-else
-    warning "No config file found to backup"
-fi
-
-# Download new version
-log "Downloading version $VERSION..."
-TEMP_DIR=$(mktemp -d)
-cd "$TEMP_DIR"
+CURRENT_VERSION=$(cat "$AGENT_DIR/VERSION" 2>/dev/null || echo unknown)
 
 if [[ "$VERSION" == "latest" ]]; then
-    DOWNLOAD_URL="${REPO_URL}/releases/latest/download/watchdock-agent-latest.tar.gz"
-else
-    DOWNLOAD_URL="${REPO_URL}/releases/download/agent-v${VERSION}/watchdock-agent-${VERSION}.tar.gz"
+    LATEST_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$REPO_URL/releases/latest") \
+        || error "Could not look up the latest release."
+    VERSION="${LATEST_URL##*/agent-v}"
 fi
+log "Upgrading from $CURRENT_VERSION to $VERSION"
 
-if ! curl -sSL "$DOWNLOAD_URL" -o agent.tar.gz; then
-    error "Failed to download version $VERSION from: $DOWNLOAD_URL"
+# ─── Download and verify, while the current agent keeps running ────────────
+DOWNLOAD_URL="$REPO_URL/releases/download/agent-v${VERSION}/watchdock-agent-${VERSION}.tar.gz"
+curl -fsSL "$DOWNLOAD_URL" -o "$WORK_DIR/agent.tar.gz" || error "Could not download $DOWNLOAD_URL. Nothing was changed."
+tar -xzf "$WORK_DIR/agent.tar.gz" -C "$WORK_DIR" || error "The download is not a valid archive. Nothing was changed."
+RELEASE_DIR="$WORK_DIR/watchdock-agent-${VERSION}"
+[[ -f "$RELEASE_DIR/agent.py" ]] || error "The release has no agent.py. Nothing was changed."
+if [[ -f "$RELEASE_DIR/SHA256SUMS" ]]; then
+    (cd "$RELEASE_DIR" && sha256sum --quiet -c SHA256SUMS) || error "Checksum mismatch. Nothing was changed."
 fi
+log "Release $VERSION downloaded and verified"
 
-# Extract
-log "Extracting new version..."
-tar -xzf agent.tar.gz
-cd watchdock-agent-*/
+# ─── From here on, any failure rolls back and restarts the agent ───────────
+rollback() {
+    warning "Upgrade failed. Restoring $CURRENT_VERSION and restarting the agent..."
+    if [[ -d "$BACKUP_DIR" ]]; then
+        cp -a "$BACKUP_DIR/." "$AGENT_DIR/"
+    fi
+    systemctl daemon-reload || true
+    systemctl start "$SERVICE_NAME" || true
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        warning "Previous version restored and running. Backup kept at $BACKUP_DIR"
+    else
+        echo -e "${RED}[ERROR]${NC} The agent did not start. Check: journalctl -u $SERVICE_NAME -n 50"
+    fi
+}
 
-# Get new version number
-NEW_VERSION="$VERSION"
-if [[ -f "VERSION" ]]; then
-    NEW_VERSION=$(cat VERSION)
-fi
+log "Stopping the agent..."
+systemctl stop "$SERVICE_NAME" 2>/dev/null || warning "Service was not running"
+trap 'rollback' ERR
 
-# Update files (preserve config)
-log "Updating agent files..."
-cp agent.py "$AGENT_DIR/"
-cp config.py "$AGENT_DIR/"
-cp log_parser.py "$AGENT_DIR/"
-cp docker_monitor.py "$AGENT_DIR/" 2>/dev/null || true
-cp container_log_collector.py "$AGENT_DIR/" 2>/dev/null || true
-cp nginx_log_collector.py "$AGENT_DIR/" 2>/dev/null || true
-cp cert_collector.py "$AGENT_DIR/" 2>/dev/null || true
-cp requirements.txt "$AGENT_DIR/"
+log "Backing up the current installation to $BACKUP_DIR"
+cp -a "$AGENT_DIR" "$BACKUP_DIR"
 
-# Update VERSION file
-echo "$NEW_VERSION" > "$AGENT_DIR/VERSION"
+log "Installing release files..."
+cp -a "$RELEASE_DIR/." "$AGENT_DIR/"
+cp -a "$BACKUP_DIR/agent_config.json" "$AGENT_DIR/agent_config.json"
+chmod 600 "$AGENT_DIR/agent_config.json"
 
-# Restore config
-if [[ -f "$CONFIG_BACKUP" ]]; then
-    log "Restoring configuration..."
-    cp "$CONFIG_BACKUP" "$AGENT_DIR/agent_config.json"
-    rm "$CONFIG_BACKUP"
-fi
-
-# Update Python dependencies
 log "Updating Python dependencies..."
-cd "$AGENT_DIR"
-
-# Use virtual environment if it exists
-if [[ -d "venv" ]]; then
-    source venv/bin/activate
-fi
-
-python3 -m pip install -r requirements.txt --upgrade --quiet 2>/dev/null || \
-    python3 -m pip install -r requirements.txt --upgrade --quiet --break-system-packages 2>/dev/null || \
-    warning "Could not update dependencies automatically"
-
-# Reload systemd if service file changed
-systemctl daemon-reload
-
-# Start the service
-log "Starting agent service..."
-systemctl start "$SERVICE_NAME"
-
-# Wait a moment and check status
-sleep 2
-
-if systemctl is-active --quiet "$SERVICE_NAME"; then
-    log "Agent restarted successfully!"
-    echo
-    echo -e "${GREEN}════════════════════════════════════════════════════════${NC}"
-    echo -e "${GREEN}✓ Upgrade completed successfully!${NC}"
-    echo -e "${GREEN}════════════════════════════════════════════════════════${NC}"
-    echo
-    log "Previous version: $CURRENT_VERSION"
-    log "Current version:  $NEW_VERSION"
-    echo
-    log "Backup location: $BACKUP_DIR"
-    log "View logs: journalctl -u $SERVICE_NAME -f"
-    echo
+if [[ -x "$AGENT_DIR/venv/bin/pip" ]]; then
+    "$AGENT_DIR/venv/bin/pip" install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet
 else
-    error "Failed to start agent. Rolling back..."
-    systemctl stop "$SERVICE_NAME"
-    rm -rf "$AGENT_DIR"
-    mv "$BACKUP_DIR" "$AGENT_DIR"
-    systemctl start "$SERVICE_NAME"
-    error "Upgrade failed. Restored from backup."
+    python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet \
+        || python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet --break-system-packages
 fi
 
-# Cleanup
-cd /
-rm -rf "$TEMP_DIR"
+log "Starting the agent..."
+systemctl daemon-reload
+systemctl start "$SERVICE_NAME"
+sleep 3
+systemctl is-active --quiet "$SERVICE_NAME"
+trap - ERR
 
-echo -e "${BLUE}════════════════════════════════════════════════════════${NC}"
-echo
+log "Upgrade complete: $CURRENT_VERSION -> $(cat "$AGENT_DIR/VERSION" 2>/dev/null || echo "$VERSION")"
+log "Backup of the previous version: $BACKUP_DIR"
+log "Logs: journalctl -u $SERVICE_NAME -f"

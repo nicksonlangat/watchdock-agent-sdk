@@ -440,9 +440,8 @@ class NginxLogCollector:
                 continue
             ts_str, level, message = match.group(1), match.group(2), match.group(3)
             try:
-                ts = datetime.strptime(ts_str, "%Y/%m/%d %H:%M:%S").replace(
-                    tzinfo=timezone.utc
-                )
+                # nginx writes error log times in the server's local time with no offset.
+                ts = datetime.strptime(ts_str, "%Y/%m/%d %H:%M:%S").astimezone(timezone.utc)  # noqa: UP017 -- agent supports Python 3.8+, datetime.UTC is 3.11+
             except ValueError:
                 continue
             events.append({
