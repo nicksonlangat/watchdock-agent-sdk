@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import List, Dict
 from config import Config
 
-AGENT_VERSION = "1.5.1"
+AGENT_VERSION = "1.5.2"
 COMMAND_LAUNCH_DELAY = 5  # seconds; lets the command result post before the service stops
 
 try:
@@ -303,7 +303,7 @@ class ObservabilityAgent:
                 timeout=30
             )
 
-            if response.status_code == 201:
+            if response.ok:
                 self.logger.debug("Server metrics sent successfully")
             elif response.status_code == 429:
                 self._metrics_paused_until = time.time() + 3600
@@ -388,8 +388,7 @@ class ObservabilityAgent:
             self.config.fetch_server_config()
             try:
                 containers = self.docker_monitor.collect_all_containers()
-                if containers:
-                    self.docker_monitor.send_container_metrics(containers)
+                if containers is not None and self.docker_monitor.send_container_metrics(containers):
                     self.logger.debug(f"Sent metrics for {len(containers)} containers")
             except Exception as e:
                 self.logger.error(f"Error in Docker monitoring loop: {e}")
