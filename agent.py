@@ -388,8 +388,7 @@ class ObservabilityAgent:
             self.config.fetch_server_config()
             try:
                 containers = self.docker_monitor.collect_all_containers()
-                if containers is not None:
-                    self.docker_monitor.send_container_metrics(containers)
+                if containers is not None and self.docker_monitor.send_container_metrics(containers):
                     self.logger.debug(f"Sent metrics for {len(containers)} containers")
             except Exception as e:
                 self.logger.error(f"Error in Docker monitoring loop: {e}")
