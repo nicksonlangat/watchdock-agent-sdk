@@ -589,7 +589,6 @@ class ObservabilityAgent:
         reasons above.)
         """
         import subprocess
-        import tempfile
 
         # Strip only a trailing "/api" path segment. A naive .replace("/api", "")
         # also matches the "/api" hiding inside "https://api.watchdock.cc" (the
@@ -601,10 +600,11 @@ class ObservabilityAgent:
         try:
             resp = requests.get(upgrade_url, timeout=15)
             resp.raise_for_status()
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False) as f:
-                f.write(resp.text)
-                script_path = f.name
-            os.chmod(script_path, 0o755)
+            # Not /tmp: under PrivateTmp=true the separate systemd-run unit can't see this process's /tmp.
+            script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pending-upgrade.sh")
+            with open(script_path, "w") as script_file:
+                script_file.write(resp.text)
+            os.chmod(script_path, 0o700)
             result = subprocess.run(
                 [
                     "systemd-run",

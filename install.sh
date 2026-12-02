@@ -108,15 +108,10 @@ setup_agent_files() {
     # Create agent directory
     mkdir -p "$AGENT_DIR"
 
-    # Copy agent files
-    cp agent.py "$AGENT_DIR/"
-    cp config.py "$AGENT_DIR/"
-    cp log_parser.py "$AGENT_DIR/"
-    cp docker_monitor.py "$AGENT_DIR/"
-    cp container_log_collector.py "$AGENT_DIR/"
-    cp nginx_log_collector.py "$AGENT_DIR/"
-    cp cert_collector.py "$AGENT_DIR/"
-    cp requirements.txt "$AGENT_DIR/"
+    # Copy every module the release ships rather than a list that goes stale. Owned by root:
+    # systemd runs the agent as root, so no other account may be able to edit these files.
+    cp ./*.py requirements.txt "$AGENT_DIR/"
+    chown -R root:root "$AGENT_DIR"
 
     # Make agent executable
     chmod +x "$AGENT_DIR/agent.py"

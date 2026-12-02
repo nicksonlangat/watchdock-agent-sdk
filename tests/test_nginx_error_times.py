@@ -13,7 +13,7 @@ ERROR_LINE = (
 )
 
 
-def parse_error_lines_in_zone(zone_name: str, lines: list[str]) -> list[dict]:
+def parse_error_lines_in_zone(zone_name: str, lines: list[str]) -> list[dict[str, str]]:
     """Parses as if the agent host's local time zone were `zone_name`."""
     original_zone = os.environ.get("TZ")
     os.environ["TZ"] = zone_name
@@ -34,6 +34,18 @@ class ErrorLogTimestampTest(unittest.TestCase):
         events = parse_error_lines_in_zone("Africa/Nairobi", [ERROR_LINE])
 
         self.assertEqual(events[0]["timestamp"], "2026-12-02T16:42:16+00:00")
+
+    def test_summer_time_offset_is_applied(self) -> None:
+        summer_line = ERROR_LINE.replace("2026/12/02", "2026/07/15")
+
+        events = parse_error_lines_in_zone("Europe/Berlin", [summer_line])
+
+        self.assertEqual(events[0]["timestamp"], "2026-07-15T17:42:16+00:00")
+
+    def test_winter_time_offset_is_applied(self) -> None:
+        events = parse_error_lines_in_zone("Europe/Berlin", [ERROR_LINE])
+
+        self.assertEqual(events[0]["timestamp"], "2026-12-02T18:42:16+00:00")
 
     def test_utc_server_times_are_unchanged(self) -> None:
         events = parse_error_lines_in_zone("UTC", [ERROR_LINE])

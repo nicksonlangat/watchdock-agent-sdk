@@ -152,7 +152,8 @@ cd - > /dev/null
 # Create tarball
 log "Creating release tarball..."
 cd "$BUILD_DIR"
-tar -czf "../$OUTPUT_FILE" "$RELEASE_NAME"
+# Root-owned entries: whoever unpacks this as root must not get files owned by the CI runner's uid.
+tar --owner=0 --group=0 --numeric-owner -czf "../$OUTPUT_FILE" "$RELEASE_NAME"
 cd - > /dev/null
 
 # Calculate final checksum

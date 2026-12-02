@@ -3,16 +3,26 @@
 # WatchDock Agent - upgrade from a GitHub release
 # Usage: sudo ./upgrade.sh [version]      e.g. sudo ./upgrade.sh 1.5.3 (default: latest)
 #
-# The release is downloaded and verified before the agent is stopped, the whole release is
-# unpacked (no hardcoded file list), and any failure after the stop restores the previous
-# files and config and starts the agent again: an upgrade never leaves it stopped.
+# Same guarantees as the fleet upgrader served at https://api.watchdock.cc/upgrade.sh:
+#   - the release is downloaded and unpacked before the agent is stopped, so a bad download changes nothing;
+#   - a complete backup exists before the stop, and any failure or interruption after it swaps that
+#     backup back in and starts the agent, so an upgrade never leaves the agent stopped;
+#   - every installed file ends up owned by root (systemd runs the agent as root);
+#   - only one upgrade runs at a time, and a backup left by an interrupted run is restored first.
+# Everything runs inside main(), so bash has read the whole script before the upgrade replaces it
+# (the release ships a new copy of this file).
 
-set -euo pipefail
+set -Eeuo pipefail
 
-VERSION="${1:-latest}"
 AGENT_DIR="/opt/watchdock-agent"
 SERVICE_NAME="watchdock-agent"
 REPO_URL="https://github.com/nicksonlangat/platform_obs_agent"
+LOCK_FILE="/run/watchdock-agent-upgrade.lock"
+START_WAIT_SECONDS=15
+BACKUP_DIR="${AGENT_DIR}-backup"
+FAILED_DIR="${AGENT_DIR}-failed"
+CURRENT_VERSION="unknown"
+WORK_DIR=""
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -21,77 +31,137 @@ NC='\033[0m'
 
 log() { echo -e "${GREEN}[UPGRADE]${NC} $1"; }
 warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
-error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+error() { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
 
-[[ $EUID -eq 0 ]] || error "This script must be run as root. Use: sudo ./upgrade.sh [version]"
-[[ -f "$AGENT_DIR/agent_config.json" ]] || error "No agent found at $AGENT_DIR. Install it first."
-
-WORK_DIR=$(mktemp -d)
-BACKUP_DIR="/opt/watchdock-agent-backup-$(date +%Y%m%d-%H%M%S)"
-trap 'rm -rf "$WORK_DIR"' EXIT
-
-CURRENT_VERSION=$(cat "$AGENT_DIR/VERSION" 2>/dev/null || echo unknown)
-
-if [[ "$VERSION" == "latest" ]]; then
-    LATEST_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$REPO_URL/releases/latest") \
-        || error "Could not look up the latest release."
-    VERSION="${LATEST_URL##*/agent-v}"
-fi
-log "Upgrading from $CURRENT_VERSION to $VERSION"
-
-# ─── Download and verify, while the current agent keeps running ────────────
-DOWNLOAD_URL="$REPO_URL/releases/download/agent-v${VERSION}/watchdock-agent-${VERSION}.tar.gz"
-curl -fsSL "$DOWNLOAD_URL" -o "$WORK_DIR/agent.tar.gz" || error "Could not download $DOWNLOAD_URL. Nothing was changed."
-tar -xzf "$WORK_DIR/agent.tar.gz" -C "$WORK_DIR" || error "The download is not a valid archive. Nothing was changed."
-RELEASE_DIR="$WORK_DIR/watchdock-agent-${VERSION}"
-[[ -f "$RELEASE_DIR/agent.py" ]] || error "The release has no agent.py. Nothing was changed."
-if [[ -f "$RELEASE_DIR/SHA256SUMS" ]]; then
-    (cd "$RELEASE_DIR" && sha256sum --quiet -c SHA256SUMS) || error "Checksum mismatch. Nothing was changed."
-fi
-log "Release $VERSION downloaded and verified"
-
-# ─── From here on, any failure rolls back and restarts the agent ───────────
-rollback() {
-    warning "Upgrade failed. Restoring $CURRENT_VERSION and restarting the agent..."
-    if [[ -d "$BACKUP_DIR" ]]; then
-        cp -a "$BACKUP_DIR/." "$AGENT_DIR/"
+cleanup() {
+    if [[ -n "$WORK_DIR" ]]; then
+        rm -rf "$WORK_DIR"
     fi
-    systemctl daemon-reload || true
-    systemctl start "$SERVICE_NAME" || true
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-        warning "Previous version restored and running. Backup kept at $BACKUP_DIR"
+    rm -rf "${BACKUP_DIR}.partial"
+}
+
+# Running means still active after the wait, with no crash-restarts in between (Restart=always would
+# otherwise make a crash-looping agent look active).
+wait_until_running() {
+    local restarts_before
+    restarts_before=$(systemctl show "$SERVICE_NAME" -p NRestarts --value 2>/dev/null || echo 0)
+    sleep "$START_WAIT_SECONDS"
+    systemctl is-active --quiet "$SERVICE_NAME" || return 1
+    [[ "$(systemctl show "$SERVICE_NAME" -p NRestarts --value 2>/dev/null || echo 0)" == "$restarts_before" ]]
+}
+
+# Swaps the whole backup in rather than copying it over, so nothing the new release added
+# (files, upgraded venv packages) survives the restore.
+restore_backup() {
+    [[ -d "$BACKUP_DIR" ]] || return 1
+    rm -rf "$FAILED_DIR"
+    if [[ -e "$AGENT_DIR" ]]; then
+        mv "$AGENT_DIR" "$FAILED_DIR"
+    fi
+    mv "$BACKUP_DIR" "$AGENT_DIR"
+    rm -rf "$FAILED_DIR"
+}
+
+rollback() {
+    trap - ERR INT TERM HUP
+    set +e
+    warning "Upgrade failed. Restoring $CURRENT_VERSION and restarting the agent..."
+    systemctl stop "$SERVICE_NAME" 2>/dev/null
+    restore_backup || warning "No complete backup found; restarting the files in place."
+    systemctl daemon-reload
+    systemctl start "$SERVICE_NAME"
+    if wait_until_running; then
+        warning "Previous version restored and running."
     else
         echo -e "${RED}[ERROR]${NC} The agent did not start. Check: journalctl -u $SERVICE_NAME -n 50"
     fi
+    exit 1
 }
 
-log "Stopping the agent..."
-systemctl stop "$SERVICE_NAME" 2>/dev/null || warning "Service was not running"
-trap 'rollback' ERR
+recover_interrupted_upgrade() {
+    rm -rf "${BACKUP_DIR}.partial"
+    [[ -d "$BACKUP_DIR" ]] || return 0
+    warning "Found a backup from an interrupted upgrade. Restoring it first..."
+    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    restore_backup
+    systemctl start "$SERVICE_NAME" || true
+}
 
-log "Backing up the current installation to $BACKUP_DIR"
-cp -a "$AGENT_DIR" "$BACKUP_DIR"
+resolve_version() {
+    local requested="$1" latest_url
+    if [[ "$requested" == "latest" ]]; then
+        latest_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$REPO_URL/releases/latest") \
+            || error "Could not look up the latest release."
+        requested="${latest_url##*/agent-v}"
+    fi
+    requested="${requested#v}"
+    [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || error "Not a release version: $requested (expected e.g. 1.5.3)."
+    echo "$requested"
+}
 
-log "Installing release files..."
-cp -a "$RELEASE_DIR/." "$AGENT_DIR/"
-cp -a "$BACKUP_DIR/agent_config.json" "$AGENT_DIR/agent_config.json"
-chmod 600 "$AGENT_DIR/agent_config.json"
+main() {
+    [[ $EUID -eq 0 ]] || error "This script must be run as root. Use: sudo ./upgrade.sh [version]"
+    if [[ ! -f "$AGENT_DIR/agent_config.json" && ! -d "$BACKUP_DIR" ]]; then
+        error "No agent found at $AGENT_DIR. Install it first."
+    fi
 
-log "Updating Python dependencies..."
-if [[ -x "$AGENT_DIR/venv/bin/pip" ]]; then
-    "$AGENT_DIR/venv/bin/pip" install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet
-else
-    python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet \
-        || python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet --break-system-packages
-fi
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || error "Another upgrade is already running."
+    trap cleanup EXIT
 
-log "Starting the agent..."
-systemctl daemon-reload
-systemctl start "$SERVICE_NAME"
-sleep 3
-systemctl is-active --quiet "$SERVICE_NAME"
-trap - ERR
+    recover_interrupted_upgrade
+    CURRENT_VERSION=$(cat "$AGENT_DIR/VERSION" 2>/dev/null || echo unknown)
+    local version
+    version=$(resolve_version "${1:-latest}")
+    log "Upgrading from $CURRENT_VERSION to $version"
 
-log "Upgrade complete: $CURRENT_VERSION -> $(cat "$AGENT_DIR/VERSION" 2>/dev/null || echo "$VERSION")"
-log "Backup of the previous version: $BACKUP_DIR"
-log "Logs: journalctl -u $SERVICE_NAME -f"
+    # Download and unpack while the current agent keeps running.
+    WORK_DIR=$(mktemp -d)
+    local download_url="$REPO_URL/releases/download/agent-v${version}/watchdock-agent-${version}.tar.gz"
+    curl -fsSL "$download_url" -o "$WORK_DIR/agent.tar.gz" \
+        || error "Could not download $download_url. Nothing was changed."
+    tar --no-same-owner -xzf "$WORK_DIR/agent.tar.gz" -C "$WORK_DIR" \
+        || error "The download is not a valid archive. Nothing was changed."
+    local release_dir="$WORK_DIR/watchdock-agent-${version}"
+    [[ -f "$release_dir/agent.py" ]] || error "The release has no agent.py. Nothing was changed."
+    # SHA256SUMS ships inside the same archive: it catches a corrupted download, not a tampered one.
+    if [[ -f "$release_dir/SHA256SUMS" ]]; then
+        (cd "$release_dir" && sha256sum --quiet -c SHA256SUMS) || error "The download is corrupted. Nothing was changed."
+    fi
+    log "Release $version downloaded and unpacked"
+
+    # A complete backup before the stop: copied under a temporary name, renamed once finished.
+    cp -a "$AGENT_DIR" "${BACKUP_DIR}.partial"
+    mv "${BACKUP_DIR}.partial" "$BACKUP_DIR"
+    log "Current installation backed up"
+
+    log "Stopping the agent..."
+    systemctl stop "$SERVICE_NAME" 2>/dev/null || warning "Service was not running"
+    trap rollback ERR INT TERM HUP
+
+    log "Installing release files..."
+    cp -R --no-preserve=ownership "$release_dir/." "$AGENT_DIR/"
+    cp "$BACKUP_DIR/agent_config.json" "$AGENT_DIR/agent_config.json"
+    chown -R root:root "$AGENT_DIR"
+    chmod 600 "$AGENT_DIR/agent_config.json"
+
+    log "Updating Python dependencies..."
+    if [[ -x "$AGENT_DIR/venv/bin/pip" ]]; then
+        "$AGENT_DIR/venv/bin/pip" install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet
+    else
+        python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet \
+            || python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet --break-system-packages
+    fi
+
+    log "Starting the agent..."
+    systemctl daemon-reload
+    systemctl start "$SERVICE_NAME"
+    wait_until_running
+    trap - ERR INT TERM HUP
+    rm -rf "$BACKUP_DIR"
+
+    log "Upgrade complete: $CURRENT_VERSION -> $version"
+    log "Logs: journalctl -u $SERVICE_NAME -f"
+}
+
+main "$@"

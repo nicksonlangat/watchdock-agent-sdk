@@ -440,7 +440,7 @@ class NginxLogCollector:
                 continue
             ts_str, level, message = match.group(1), match.group(2), match.group(3)
             try:
-                # nginx writes error log times in the server's local time with no offset.
+                # No offset in nginx error logs: read as host-local (a UTC nginx container on a non-UTC host is off).
                 ts = datetime.strptime(ts_str, "%Y/%m/%d %H:%M:%S").astimezone(timezone.utc)  # noqa: UP017 -- agent supports Python 3.8+, datetime.UTC is 3.11+
             except ValueError:
                 continue
