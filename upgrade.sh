@@ -9,16 +9,16 @@
 #     backup back in and starts the agent, so an upgrade never leaves the agent stopped;
 #   - every installed file ends up owned by root (systemd runs the agent as root);
 #   - only one upgrade runs at a time, and a backup left by an interrupted run is restored first.
-# Everything runs inside main(), so bash has read the whole script before the upgrade replaces it
-# (the release ships a new copy of this file).
+# Everything runs inside main(), called with its exit on one line, so the release replacing this
+# very file mid-run is safe.
 
 set -Eeuo pipefail
 
-AGENT_DIR="/opt/watchdock-agent"
-SERVICE_NAME="watchdock-agent"
-REPO_URL="https://github.com/nicksonlangat/platform_obs_agent"
-LOCK_FILE="/run/watchdock-agent-upgrade.lock"
-START_WAIT_SECONDS=15
+AGENT_DIR="${WATCHDOCK_INSTALL_DIR:-/opt/watchdock-agent}"
+SERVICE_NAME="${WATCHDOCK_SERVICE_NAME:-watchdock-agent}"
+REPO_URL="${WATCHDOCK_REPO_URL:-https://github.com/nicksonlangat/platform_obs_agent}"
+LOCK_FILE="${WATCHDOCK_UPGRADE_LOCK:-/run/watchdock-agent-upgrade.lock}"
+START_WAIT_SECONDS="${WATCHDOCK_START_WAIT_SECONDS:-15}"
 BACKUP_DIR="${AGENT_DIR}-backup"
 FAILED_DIR="${AGENT_DIR}-failed"
 CURRENT_VERSION="unknown"
@@ -33,6 +33,7 @@ log() { echo -e "${GREEN}[UPGRADE]${NC} $1"; }
 warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
 error() { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
 
+# shellcheck disable=SC2329  # called through `trap cleanup EXIT`
 cleanup() {
     if [[ -n "$WORK_DIR" ]]; then
         rm -rf "$WORK_DIR"
@@ -62,8 +63,11 @@ restore_backup() {
     rm -rf "$FAILED_DIR"
 }
 
+# shellcheck disable=SC2329  # called through `trap rollback ERR INT TERM HUP`
 rollback() {
-    trap - ERR INT TERM HUP
+    # Ignore further signals: a second Ctrl-C between the two moves would leave no install at all.
+    trap - ERR
+    trap '' INT TERM HUP
     set +e
     warning "Upgrade failed. Restoring $CURRENT_VERSION and restarting the agent..."
     systemctl stop "$SERVICE_NAME" 2>/dev/null
@@ -82,9 +86,11 @@ recover_interrupted_upgrade() {
     rm -rf "${BACKUP_DIR}.partial"
     [[ -d "$BACKUP_DIR" ]] || return 0
     warning "Found a backup from an interrupted upgrade. Restoring it first..."
+    trap rollback ERR INT TERM HUP
     systemctl stop "$SERVICE_NAME" 2>/dev/null || true
     restore_backup
     systemctl start "$SERVICE_NAME" || true
+    trap - ERR INT TERM HUP
 }
 
 resolve_version() {
@@ -135,9 +141,9 @@ main() {
     mv "${BACKUP_DIR}.partial" "$BACKUP_DIR"
     log "Current installation backed up"
 
+    trap rollback ERR INT TERM HUP
     log "Stopping the agent..."
     systemctl stop "$SERVICE_NAME" 2>/dev/null || warning "Service was not running"
-    trap rollback ERR INT TERM HUP
 
     log "Installing release files..."
     cp -R --no-preserve=ownership "$release_dir/." "$AGENT_DIR/"
@@ -146,22 +152,25 @@ main() {
     chmod 600 "$AGENT_DIR/agent_config.json"
 
     log "Updating Python dependencies..."
-    if [[ -x "$AGENT_DIR/venv/bin/pip" ]]; then
-        "$AGENT_DIR/venv/bin/pip" install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet
-    else
-        python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet \
-            || python3 -m pip install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet --break-system-packages
+    if [[ ! -x "$AGENT_DIR/venv/bin/pip" ]]; then
+        warning "No virtual environment found, recreating it..."
+        python3 -m venv "$AGENT_DIR/venv"
+        "$AGENT_DIR/venv/bin/pip" install --upgrade pip --quiet
     fi
+    "$AGENT_DIR/venv/bin/pip" install -r "$AGENT_DIR/requirements.txt" --upgrade --quiet
 
     log "Starting the agent..."
     systemctl daemon-reload
     systemctl start "$SERVICE_NAME"
     wait_until_running
     trap - ERR INT TERM HUP
-    rm -rf "$BACKUP_DIR"
+    # Renamed first: a delete cut short must leave a .partial (discarded), never a half-deleted backup.
+    mv "$BACKUP_DIR" "${BACKUP_DIR}.partial"
+    rm -rf "${BACKUP_DIR}.partial" "$AGENT_DIR/.pending-upgrade.sh"
 
     log "Upgrade complete: $CURRENT_VERSION -> $version"
     log "Logs: journalctl -u $SERVICE_NAME -f"
 }
 
-main "$@"
+# One line: bash parses all of it before running main, so it never reads this file again afterwards.
+main "$@"; exit $?

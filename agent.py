@@ -600,11 +600,11 @@ class ObservabilityAgent:
         try:
             resp = requests.get(upgrade_url, timeout=15)
             resp.raise_for_status()
-            # Not /tmp: under PrivateTmp=true the separate systemd-run unit can't see this process's /tmp.
+            # Not /tmp (PrivateTmp hides it from systemd-run); swapped in, so a running copy is never rewritten.
             script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pending-upgrade.sh")
-            with open(script_path, "w") as script_file:
+            with open(f"{script_path}.download", "w") as script_file:
                 script_file.write(resp.text)
-            os.chmod(script_path, 0o700)
+            os.replace(f"{script_path}.download", script_path)
             result = subprocess.run(
                 [
                     "systemd-run",
