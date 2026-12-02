@@ -41,13 +41,10 @@ class DockerMonitor:
         self.logger.debug("Docker not available or not accessible")
         return False
 
-    def collect_all_containers(self) -> List[Dict]:
-        """
-        Discover ALL running containers and collect metrics for each.
-        Returns list of container metric dicts.
-        """
+    # Quoted: customers run Python 3.8. None means Docker couldn't be read; sending [] then would hide a dead daemon.
+    def collect_all_containers(self) -> "list[dict] | None":
         if not self.docker_available:
-            return []
+            return None
 
         containers = []
 
@@ -61,7 +58,7 @@ class DockerMonitor:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             if result.returncode != 0:
                 self.logger.warning(f"Docker ps failed: {result.stderr}")
-                return containers
+                return None
 
             for line in result.stdout.strip().split('\n'):
                 if not line.strip():
@@ -82,8 +79,10 @@ class DockerMonitor:
 
         except subprocess.TimeoutExpired:
             self.logger.warning("Docker ps command timed out")
+            return None
         except Exception as e:
             self.logger.error(f"Error collecting container list: {e}")
+            return None
 
         return containers
 
