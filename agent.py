@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import List, Dict
 from config import Config
 
-AGENT_VERSION = "1.5.2"
+AGENT_VERSION = "1.5.3"
 COMMAND_LAUNCH_DELAY = 5  # seconds; lets the command result post before the service stops
 
 try:
@@ -589,7 +589,6 @@ class ObservabilityAgent:
         reasons above.)
         """
         import subprocess
-        import tempfile
 
         # Strip only a trailing "/api" path segment. A naive .replace("/api", "")
         # also matches the "/api" hiding inside "https://api.watchdock.cc" (the
@@ -601,10 +600,11 @@ class ObservabilityAgent:
         try:
             resp = requests.get(upgrade_url, timeout=15)
             resp.raise_for_status()
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False) as f:
-                f.write(resp.text)
-                script_path = f.name
-            os.chmod(script_path, 0o755)
+            # Not /tmp (PrivateTmp hides it from systemd-run); swapped in, so a running copy is never rewritten.
+            script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pending-upgrade.sh")
+            with open(f"{script_path}.download", "w") as script_file:
+                script_file.write(resp.text)
+            os.replace(f"{script_path}.download", script_path)
             result = subprocess.run(
                 [
                     "systemd-run",

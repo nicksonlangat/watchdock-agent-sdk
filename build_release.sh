@@ -32,13 +32,8 @@ mkdir -p "$RELEASE_DIR"
 
 # Copy agent files
 log "Copying agent files..."
-cp agent.py "$RELEASE_DIR/"
-cp config.py "$RELEASE_DIR/"
-cp docker_monitor.py "$RELEASE_DIR/"
-cp container_log_collector.py "$RELEASE_DIR/"
-cp nginx_log_collector.py "$RELEASE_DIR/"
-cp cert_collector.py "$RELEASE_DIR/"
-cp requirements.txt "$RELEASE_DIR/"
+# Every top-level module, so a new one can't be left out (install.sh copies ./*.py the same way).
+cp ./*.py requirements.txt "$RELEASE_DIR/"
 cp install.sh "$RELEASE_DIR/"
 cp upgrade.sh "$RELEASE_DIR/"
 cp quickstart.sh "$RELEASE_DIR/" 2>/dev/null || true
@@ -152,7 +147,8 @@ cd - > /dev/null
 # Create tarball
 log "Creating release tarball..."
 cd "$BUILD_DIR"
-tar -czf "../$OUTPUT_FILE" "$RELEASE_NAME"
+# Root-owned entries: whoever unpacks this as root must not get files owned by the CI runner's uid.
+tar --owner=0 --group=0 --numeric-owner -czf "../$OUTPUT_FILE" "$RELEASE_NAME"
 cd - > /dev/null
 
 # Calculate final checksum
