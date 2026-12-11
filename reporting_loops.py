@@ -62,19 +62,25 @@ class ReportingLoopsMixin:
             time.sleep(self.config.get("metrics_interval", 300))
 
     def _docker_monitoring_loop(self) -> None:
+        docker_monitor = self.docker_monitor
+        if docker_monitor is None:
+            return
         self.logger.info("Starting Docker monitoring loop")
         while self.running:
             if self._wait_while_paused():
                 continue
             try:
-                containers = self.docker_monitor.collect_all_containers()
-                if containers is not None and self.docker_monitor.send_container_metrics(containers):
+                containers = docker_monitor.collect_all_containers()
+                if containers is not None and docker_monitor.send_container_metrics(containers):
                     self.logger.debug(f"Sent metrics for {len(containers)} containers")
             except Exception as error:  # noqa: BLE001  # the loop thread must outlive any failed pass; logged
                 self.logger.error(f"Error in Docker monitoring loop: {error}")
             time.sleep(self.config.get("docker_metrics_interval", 60))
 
     def _container_log_collection_loop(self) -> None:
+        container_log_collector = self.container_log_collector
+        if container_log_collector is None:
+            return
         self.logger.info("Starting container log collection loop")
         while self.running:
             if self._wait_while_paused():
@@ -83,9 +89,9 @@ class ReportingLoopsMixin:
                 time.sleep(self.config.get("container_log_interval", 30))
                 continue
             try:
-                logs = self.container_log_collector.collect_logs()
+                logs = container_log_collector.collect_logs()
                 if logs:
-                    status_code = self.container_log_collector.send_logs(logs)
+                    status_code = container_log_collector.send_logs(logs)
                     if status_code == PLAN_UPGRADE_REQUIRED_STATUS:
                         self.config.config["collect_container_logs"] = False
                         self.logger.info(
@@ -98,22 +104,28 @@ class ReportingLoopsMixin:
             time.sleep(self.config.get("container_log_interval", 30))
 
     def _nginx_log_collection_loop(self) -> None:
+        nginx_log_collector = self.nginx_log_collector
+        if nginx_log_collector is None:
+            return
         self.logger.info("Starting nginx log collection loop")
         while self.running:
             if self._wait_while_paused():
                 continue
             try:
-                self.nginx_log_collector.collect_and_send()
+                nginx_log_collector.collect_and_send()
             except Exception as error:  # noqa: BLE001  # the loop thread must outlive any failed pass; logged
                 self.logger.error(f"Error in nginx log collection loop: {error}")
             time.sleep(self.config.get("nginx_interval", 60))
 
     def _cert_collection_loop(self) -> None:
+        cert_collector = self.cert_collector
+        if cert_collector is None:
+            return
         while self.running:
             if self._wait_while_paused():
                 continue
             try:
-                self.cert_collector.collect_and_send()
+                cert_collector.collect_and_send()
             except Exception as error:  # noqa: BLE001  # the loop thread must outlive any failed pass; logged
                 self.logger.error(f"Error in certificate collection loop: {error}")
             time.sleep(self.config.get("cert_interval", 3600))
