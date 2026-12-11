@@ -18,6 +18,7 @@ AGENT_CONFIG_KEYS = (
     "nginx_interval",
     "nginx_sources",
     "auto_update",
+    "paused",
 )
 
 MIN_REFRESH_INTERVAL = 30  # seconds — never hit the API more often than this
@@ -149,6 +150,8 @@ class Config:
             )
             response.raise_for_status()
             server_config = response.json()
+            if "paused" in server_config:
+                self._log_pause_change(was_paused=self.is_paused(), is_paused=bool(server_config["paused"]))
 
             updated = False
             for key in AGENT_CONFIG_KEYS:
@@ -166,6 +169,17 @@ class Config:
         except Exception as exc:
             logger.warning("Could not fetch server config, using local defaults: %s", exc)
             return False
+
+    def is_paused(self) -> bool:
+        """Paused from the dashboard: collect and send nothing, but keep polling config to resume."""
+        return bool(self.config.get("paused", False))
+
+    @staticmethod
+    def _log_pause_change(*, was_paused: bool, is_paused: bool) -> None:
+        if is_paused and not was_paused:
+            logger.info("Server paused from the dashboard: reporting stops until it is resumed")
+        elif was_paused and not is_paused:
+            logger.info("Server resumed: reporting again")
 
     def validate(self) -> bool:
         """Validate only api_token is required now (auto-discovery handles the rest)"""

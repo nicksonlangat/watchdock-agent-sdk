@@ -13,8 +13,9 @@ import socket
 from datetime import datetime, timezone
 from typing import List, Dict
 from config import Config
+from reporting_loops import ReportingLoopsMixin
 
-AGENT_VERSION = "1.5.3"
+AGENT_VERSION = "1.6.0"
 COMMAND_LAUNCH_DELAY = 5  # seconds; lets the command result post before the service stops
 
 try:
@@ -51,7 +52,7 @@ try:
 except ImportError:
     CERT_COLLECTOR_AVAILABLE = False
 
-class ObservabilityAgent:
+class ObservabilityAgent(ReportingLoopsMixin):
     def __init__(self):
         self.config = Config()
         self.running = False
@@ -314,20 +315,6 @@ class ObservabilityAgent:
         except Exception as e:
             self.logger.error(f"Error sending server metrics: {e}")
 
-    def _metrics_loop(self):
-        """Periodically send server metrics"""
-        self.logger.info("Starting metrics collection loop")
-
-        while self.running:
-            self.config.fetch_server_config()
-            try:
-                self._send_server_metrics()
-            except Exception as e:
-                self.logger.error(f"Error in metrics loop: {e}")
-            if self.config.get('auto_update', False):
-                self._check_for_update()
-            time.sleep(self.config.get('metrics_interval', 300))
-
     def _get_server_ip(self) -> str:
         """Get the actual server IP address that would be used for external connections"""
         try:
@@ -379,43 +366,6 @@ class ObservabilityAgent:
                 continue
 
         return None
-
-    def _docker_monitoring_loop(self):
-        """Periodically collect and send Docker container metrics"""
-        self.logger.info("Starting Docker monitoring loop")
-
-        while self.running:
-            self.config.fetch_server_config()
-            try:
-                containers = self.docker_monitor.collect_all_containers()
-                if containers is not None and self.docker_monitor.send_container_metrics(containers):
-                    self.logger.debug(f"Sent metrics for {len(containers)} containers")
-            except Exception as e:
-                self.logger.error(f"Error in Docker monitoring loop: {e}")
-            time.sleep(self.config.get('docker_metrics_interval', 60))
-
-    def _container_log_collection_loop(self):
-        """Periodically collect and send Docker container logs"""
-        self.logger.info("Starting container log collection loop")
-        while self.running:
-            self.config.fetch_server_config()
-            if not self.config.get('collect_container_logs', True):
-                time.sleep(self.config.get('container_log_interval', 30))
-                continue
-            try:
-                logs = self.container_log_collector.collect_logs()
-                if logs:
-                    status_code = self.container_log_collector.send_logs(logs)
-                    if status_code == 403:
-                        self.config.config['collect_container_logs'] = False
-                        self.logger.info(
-                            "Container log collection disabled — upgrade your plan to access Docker container logs"
-                        )
-                    else:
-                        self.logger.debug(f"Sent {len(logs)} container log entries")
-            except Exception as e:
-                self.logger.error(f"Error in container log collection loop: {e}")
-            time.sleep(self.config.get('container_log_interval', 30))
 
     def _docker_command_loop(self):
         """Poll for pending Docker commands and execute them."""
@@ -523,26 +473,6 @@ class ObservabilityAgent:
             return False, result.stderr.strip()[:500] or "systemd-run failed"
         self.logger.info(f"Restart scheduled in {COMMAND_LAUNCH_DELAY}s")
         return True, f"Restart scheduled in {COMMAND_LAUNCH_DELAY}s. The agent reports again once it's back."
-
-    def _nginx_log_collection_loop(self):
-        """Periodically collect and send nginx access metrics and error events"""
-        self.logger.info("Starting nginx log collection loop")
-
-        while self.running:
-            self.config.fetch_server_config()
-            try:
-                self.nginx_log_collector.collect_and_send()
-            except Exception as e:
-                self.logger.error(f"Error in nginx log collection loop: {e}")
-            time.sleep(self.config.get('nginx_interval', 60))
-
-    def _cert_collection_loop(self):
-        while self.running:
-            try:
-                self.cert_collector.collect_and_send()
-            except Exception as e:
-                self.logger.error(f"Error in certificate collection loop: {e}")
-            time.sleep(self.config.get('cert_interval', 3600))
 
     def _check_for_update(self):
         """Check if a newer agent version is available and self-update if so."""
